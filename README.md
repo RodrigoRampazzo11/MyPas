@@ -4,6 +4,12 @@ Compilador didático em C, construído de forma incremental, para um subconjunto
 linguagem Pascal (léxico, sintático e geração de código em assembly x86). Projeto
 de estudo de disciplina de Compiladores — ainda incompleto.
 
+## Integrantes
+
+- Gabriel Coelho de Moraes;
+- Moises Nascimento Dearo;
+- Rodrigo Tedeschi Rampazzo.
+
 ## Estrutura do projeto
 
 ```
