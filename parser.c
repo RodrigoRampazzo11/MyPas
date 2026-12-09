@@ -2,6 +2,7 @@
 #include <stdlib.h>
 #include <ctype.h>
 #include <string.h>
+#include <stdint.h>
 #include <tokens.h>
 #include <lexer.h>
 #include <keywords.h>
@@ -16,6 +17,10 @@ int lexlvl = 0;// stands for Pascal's lexical level for nested subprograms (proc
 
 int syn_errors = 0;// syntax errors (recovered from in match(), never fatal)
 int sem_errors = 0;// semantic errors (undeclared/redeclared ids, type mismatches, arity, ...)
+
+int nextlabel = 1;// running counter for control-flow labels (.L1, .L2, ...),
+                   // used by both stmt()'s IF handling and block()'s
+                   // per-subprogram "jump around the body" label
 
 // subprogram descriptor currently enclosing the point of parsing (one slot
 // per lexical level, same indexing rationale as symtab.c's scope arrays):
@@ -115,6 +120,10 @@ _idlist_header:
 			goto _idlist_header;
 		}
 	}
+	int frame_size = symtab_local_frame_size();
+	if (frame_size > 0) {
+		fprintf(objfile, "\tsubq $%d, %%rsp\n", frame_size);
+	}
 
 	// check the header of subprograms
 	while (lookahead == PROCEDURE || lookahead == FUNCTION) {
@@ -134,10 +143,10 @@ _idlist_header:
 		/*[[1]]*/lexlvl++/*[[1]]*/;
 		symtab_enter_scope();
 		current_func[lexlvl] = func_flag ? descriptor : -1;
-		paramfirst = symtab_nextentry;
+		int symfirst = symtab_nextentry;
 		parmlist();
-		paramlast = symtab_nextentry;
-		symtab_assign_param_offsets(paramfirst, paramlast);
+		int symlast = symtab_nextentry;
+		symtab_assign_param_offsets(symfirst, symlast);
 		if (func_flag) {
 			objtype = FUNCTYPE;
 			match(':');
@@ -145,6 +154,15 @@ _idlist_header:
 		}
 		match(';');
 		/*[[2]]*/
+		// the [symfirst,symlast) range lives in the main symbol table, which
+		// gets truncated the moment this subprogram's own scope closes
+		// (symtab_exit_scope below) and its slots get reused by whatever is
+		// declared next -- so the parameter list a CALLER needs (type,
+		// byref) is copied out into a permanent, never-truncated table
+		// first, and paramfirst/paramlast are stored as indices into THAT
+		// table instead.
+		paramfirst = symtab_commit_params(symfirst, symlast);
+		paramlast = paramfirst + (symlast - symfirst);
 		symtab[descriptor].type = ty;
 		symtab[descriptor].objtype = objtype;
 		symtab[descriptor].paramfirst = paramfirst;
@@ -152,10 +170,17 @@ _idlist_header:
 		sprintf(symtab[descriptor].offset, "proc_%d", ++label_counter);
 		/*[[2]]*/
 
-		// per-subprogram prologue; no explicit stack reservation for locals
-		// (relies on the x86-64 red zone below %rsp, same simplification
-		// already shown by this project's own math-cases.s/test-as.s for a
-		// handful of 8-byte slots -- see the README for the full rationale).
+		// falling into this subprogram's own label sequentially (as opposed
+		// to reaching it through an actual "call") would run its body
+		// unconditionally as part of whatever lexically encloses it (the
+		// top-level program, or an outer subprogram) -- so a jump around it
+		// is needed; the label only has a caller through emit_call()'s own
+		// explicit "call".
+		int skiplabel = nextlabel++;
+		fprintf(objfile, "\tjmp .L%d\n", skiplabel);
+
+		// block() reserves this subprogram's local slots after parsing its
+		// declarations, before emitting any nested subprograms or body code.
 		fprintf(objfile, "%s:\n", symtab[descriptor].offset);
 		fprintf(objfile, "\tpushq %%rbp\n");
 		fprintf(objfile, "\tmovq %%rsp, %%rbp\n");
@@ -165,6 +190,7 @@ _idlist_header:
 		fprintf(objfile, "\tmovq %%rbp, %%rsp\n");
 		fprintf(objfile, "\tpopq %%rbp\n");
 		fprintf(objfile, "\tret\n");
+		fprintf(objfile, ".L%d:\n", skiplabel);
 
 		match(';');
 		/*[[3]]*/symtab_exit_scope(); lexlvl--/*[[3]]*/;
@@ -234,8 +260,6 @@ _stmt_header:
 	}
 }
 
-int nextlabel = 1;
-
 void stmt(void)
 {
 	char name[MAXIDLEN+1];
@@ -280,6 +304,7 @@ void stmt(void)
 						resolve_operand(descriptor, operand);
 						switch(acctype) {
 							case INT32:
+							case BOOL: // represented the same way as INT32: 0/1 in %eax
 								fprintf(objfile, "\tmovl %%eax, %s\n", operand);
 								break;
 							case INT64:
@@ -318,21 +343,31 @@ void stmt(void)
 				sem_errors++;
 			}
 			/**/
-			/*1*/fprintf(objfile,"\tjz .L%d\n",lbl1=lbl2=nextlabel++)/*1*/;
-			match(THEN);
-			stmt();fprintf(objfile,"\t<stmt¹.as>\n");
-			if (lookahead == ELSE) {
-				match(ELSE)/*2*/;
-				stmt();fprintf(objfile,"\t<stmt².as>\n");
-				/*2*/fprintf(objfile, "\tjmp .L%d\n.L%d\n", lbl2 = nextlabel++, lbl1)/*2*/;
-			}
-			/*3*/fprintf(objfile, ".L%d\n", lbl2)/*3*/;
 			/* convention:
-			 * 1: 		jz .ELSE|.ENDIF
-			 * 2: 		jmp .ENDIF
-			 * 	  .ELSE // case ELSE
-			 * 3: .ENDIF
+			 * 1: jz .LBL1        -- false condition: skip THEN, land on
+			 *                       .LBL1 (start of ELSE, or straight to
+			 *                       "end if" when there is no ELSE)
+			 *    <then-stmt>
+			 * 2: jmp .LBL2       -- (only when there IS an else) true
+			 *                       condition finished THEN: skip over ELSE
+			 *    .LBL1:          -- else branch starts here
+			 *    <else-stmt>
+			 * 3: .LBL2:          -- end if
 			 */
+			lbl1 = nextlabel++;
+			/*1*/fprintf(objfile, "\tjz .L%d\n", lbl1)/*1*/;
+			match(THEN);
+			stmt();
+			if (lookahead == ELSE) {
+				lbl2 = nextlabel++;
+				/*2*/fprintf(objfile, "\tjmp .L%d\n", lbl2)/*2*/;
+				fprintf(objfile, ".L%d:\n", lbl1);
+				match(ELSE);
+				stmt();
+				/*3*/fprintf(objfile, ".L%d:\n", lbl2)/*3*/;
+			} else {
+				fprintf(objfile, ".L%d:\n", lbl1);
+			}
 			break;
 		case REPEAT:
 			match(REPEAT);
@@ -395,7 +430,6 @@ int expr(int priortype) // it might be a logical type
 int smpexpr(int acctype)
 {
 	/**/char name[MAXIDLEN+1]/**/;
-	/**/int val;/**/
 	/**/int newtype = VOID;/**/
 	/**/int var_descriptor;/**/
 	if (lookahead == '+' || lookahead == '-') {
@@ -414,16 +448,36 @@ int smpexpr(int acctype)
 			break;
 		case FLT:// flt32 -> REAL
 			/**/
-			*((float *)&val) = atof(lexeme);
-			fprintf(objfile, "\tmovss $%d, %%xmm0\n", val);
+			{
+				float value = (float)atof(lexeme);
+				int32_t bits;
+				memcpy(&bits, &value, sizeof bits);
+				fprintf(objfile, "\tmovl $%d, %%eax\n", bits);
+				fprintf(objfile, "\tmovd %%eax, %%xmm0\n");
+			}
 			/**/
 			match(FLT);
 			newtype = iscompat(newtype, FLT32);
+			break;
+		case TRUE:
+			fprintf(objfile, "\tmovl $1, %%eax\n");
+			match(TRUE);
+			newtype = iscompat(newtype, BOOL);
+			break;
+		case FALSE:
+			fprintf(objfile, "\tmovl $0, %%eax\n");
+			match(FALSE);
+			newtype = iscompat(newtype, BOOL);
 			break;
 		case ID:
 			/**/
 			strcpy(name, lexeme);
 			var_descriptor = symtab_lookup(name);
+			// match(ID) must happen BEFORE dispatching on objtype: a
+			// function call needs to see whatever comes right after its
+			// own name (an optional "(" for the argument list), not the
+			// name token itself.
+			match(ID);
 			if (var_descriptor < 0) {
 				fprintf(stderr, "%s undefined at line %d.\n",
 						name, line);
@@ -436,6 +490,7 @@ int smpexpr(int acctype)
 							resolve_operand(var_descriptor, operand);
 							switch(symtab[var_descriptor].type) {
 								case INT32:
+								case BOOL: // represented the same way as INT32: 0/1 in %eax
 									fprintf(objfile, "\tmovl %s, %%eax\n", operand);
 									break;
 								case FLT32:
@@ -454,24 +509,40 @@ int smpexpr(int acctype)
 				}
 			}
 			/**/
-			match(ID);
+			break;
+		case '(':
+			match('('); newtype = iscompat(newtype, expr(VOID)); match(')');
 			break;
 		default:
-			match('('); newtype = iscompat(newtype, expr(VOID)); match(')');
+			// no valid factor at all under the current token: report and
+			// return without recursing into expr()/smpexpr() -- unlike the
+			// '(' case above, there is nothing to parse here, so calling
+			// expr() anyway would re-enter this same default case with the
+			// very same (unconsumed) lookahead whenever it is also a panic-
+			// mode synchronization token, recursing without end instead of
+			// unwinding so the enclosing match() calls can resynchronize.
+			fprintf(stderr, "expected an expression at line %d.\n", line);
+			syn_errors++;
 	}
-	// is there a pending * or / operations:
+	// is there a pending * or / (or integer div/mod) operations:
 
 	// if (lookahead == otimes)
-	if (lookahead == '*' || lookahead == '/') {
+	if (lookahead == '*' || lookahead == '/' || lookahead == DIV || lookahead == MOD) {
 		/**/
 		int oper = lookahead;
 		match(oper);
 		if (!is_op_compat(newtype, oper)) {
-			fprintf(stderr, "operator '%c' not compatible with the accumulated type at line %d.\n", oper, line);
+			if (oper == DIV || oper == MOD) {
+				fprintf(stderr, "'%s' requires integer operands at line %d.\n",
+						oper == DIV ? "div" : "mod", line);
+			} else {
+				fprintf(stderr, "operator '%c' not compatible with the accumulated type at line %d.\n", oper, line);
+			}
 			sem_errors++;
 		} else if (oper == '/') {
 			newtype = FLT32;// division is always real, even between integers
 		}
+		// DIV/MOD keep the accumulated type as-is (already checked integer above)
 		/**/
 		goto _F;
 	}
@@ -519,9 +590,10 @@ int isrelop(void)
 	return 0;
 }
 
-// checks whether "oper" (+ - * /) may be applied to a value already of type
-// "acctype"; the required subset only needs these four arithmetic operators
-// over the numeric types (DIV, MOD, AND, OR, NOT are out of scope here)
+// checks whether "oper" (+ - * / div mod) may be applied to a value already
+// of type "acctype". '+ - * /' work over any numeric type (AND, OR, NOT are
+// still out of scope here); DIV/MOD additionally require integer operands,
+// since integer division/remainder isn't meaningful over a real.
 int is_op_compat(int acctype, int oper)
 {
 	switch(oper) {
@@ -530,6 +602,13 @@ int is_op_compat(int acctype, int oper)
 				case INT32: case INT64: case FLT32: case FLT64:
 					return acctype;
 			}
+			break;
+		case DIV: case MOD:
+			switch(acctype) {
+				case INT32: case INT64:
+					return acctype;
+			}
+			break;
 	}
 	return 0;// operator not supported for this type in the required subset
 }
@@ -617,7 +696,7 @@ static int emit_call(int descriptor)
 			for (;;) {
 				int paramdesc = (got < expected) ? first + got : -1;
 
-				if (paramdesc > -1 && symtab[paramdesc].byref) {
+				if (paramdesc > -1 && paramdescs[paramdesc].byref) {
 					if (lookahead != ID) {
 						fprintf(stderr, "argument %d of '%s' requires a variable (VAR parameter) at line %d.\n",
 								got + 1, symtab[descriptor].name, line);
@@ -638,7 +717,7 @@ static int emit_call(int descriptor)
 							resolve_operand(argdesc, operand);
 							fprintf(objfile, "\tleaq %s, %%r10\n", operand);
 							fprintf(objfile, "\tpushq %%r10\n");
-							if (!iscompat(symtab[paramdesc].type, symtab[argdesc].type)) {
+							if (!iscompat(paramdescs[paramdesc].type, symtab[argdesc].type)) {
 								fprintf(stderr, "incompatible argument %d type in call to '%s' at line %d.\n",
 										got + 1, symtab[descriptor].name, line);
 								sem_errors++;
@@ -653,7 +732,7 @@ static int emit_call(int descriptor)
 					} else {
 						fprintf(objfile, "\tpushq %%rax\n");
 					}
-					if (paramdesc > -1 && !iscompat(symtab[paramdesc].type, argtype)) {
+					if (paramdesc > -1 && !iscompat(paramdescs[paramdesc].type, argtype)) {
 						fprintf(stderr, "incompatible argument %d type in call to '%s' at line %d.\n",
 								got + 1, symtab[descriptor].name, line);
 						sem_errors++;
@@ -724,7 +803,13 @@ void match(int required)
 	// grammar is reached; EOF always bounds the skip, so this never loops
 	// forever, and a single bad token does not cascade into a run of
 	// unrelated diagnostics for everything that follows it.
-	while (lookahead != required && lookahead != 0 && !is_sync_token(lookahead)) {
+	//
+	// gettoken()'s final fallback is a bare getc(), which returns the
+	// standard EOF sentinel (-1) at end of file -- NOT 0 (no token in this
+	// lexer is ever 0). Checking from EOF here is what lets this loop
+	// terminate on a source file where, e.g., an unclosed "{" comment
+	// silently swallows everything up to the end of the file.
+	while (lookahead != required && lookahead != EOF && !is_sync_token(lookahead)) {
 		lookahead = gettoken(targetfile);
 	}
 

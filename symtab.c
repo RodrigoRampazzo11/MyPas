@@ -7,6 +7,9 @@
 SYMTAB symtab[SYMTABSIZE];
 int symtab_nextentry = 0;
 
+PARAMDESC paramdescs[MAXPARAMDESCS];
+static int paramdescs_next = 0;
+
 // per-lexical-level bookkeeping, indexed by lexlvl; correct even for sibling
 // subprograms at the same level because siblings are always fully entered
 // and exited (scope truncated back) before the next one starts, so each
@@ -79,16 +82,39 @@ void symtab_mark_byref_batch(int first, int last, int byref)
 
 // assigns parameter offsets in one pass, once the whole parameter list of a
 // subprogram is known (paramlast is only known after parmlist() returns).
-// Offsets grow from the FIRST declared parameter (24, closest to the static
-// link) to the LAST (largest) -- this is only safe because the call site
-// pushes arguments in the matching order (see emit_call() in parser.c).
+// Arguments are pushed in declaration order, so the last argument is closest
+// to the static link at 24(%rbp); offsets must therefore be assigned backward.
 void symtab_assign_param_offsets(int first, int last)
 {
-    param_offset[lexlvl] = 24;
+    param_offset[lexlvl] = 24 + 8 * (last - first - 1);
     for (int i = first; i < last; i++) {
         sprintf(symtab[i].offset, "%d", param_offset[lexlvl]);
-        param_offset[lexlvl] += 8;
+        param_offset[lexlvl] -= 8;
     }
+}
+
+int symtab_local_frame_size(void)
+{
+    return -local_offset[lexlvl];
+}
+
+// copies [first,last)'s type/byref out of the (truncatable) symtab[] into
+// the permanent paramdescs[] table, and returns the index where the copy
+// starts (the new, permanent, [returned, returned+(last-first)) range).
+int symtab_commit_params(int first, int last)
+{
+    int base = paramdescs_next;
+    for (int i = first; i < last; i++) {
+        if (paramdescs_next >= MAXPARAMDESCS) {
+            fprintf(stderr, "too many parameters declared overall (internal limit reached).\n");
+            sem_errors++;
+            break;
+        }
+        paramdescs[paramdescs_next].type = symtab[i].type;
+        paramdescs[paramdescs_next].byref = symtab[i].byref;
+        paramdescs_next++;
+    }
+    return base;
 }
 
 void symtab_enter_scope(void)

@@ -4,12 +4,6 @@ Compilador didático em C, construído de forma incremental, para um subconjunto
 linguagem Pascal (léxico, sintático e geração de código em assembly x86). Projeto
 de estudo de disciplina de Compiladores — ainda incompleto.
 
-## Integrantes
-
-- Gabriel Coelho de Moraes;
-- Moises Nascimento Dearo;
-- Rodrigo Tedeschi Rampazzo.
-
 ## Estrutura do projeto
 
 ```
@@ -91,6 +85,14 @@ Exemplos documentados:
   zero), imprimir pelo menos um diagnóstico de erro sintático em `stderr`, e
   **não criar** `saida.s`.
 
+Há também uma bateria maior de testes em `Bateria de testes/` (5 "correto",
+5 "erro"), com o script `run-tests.sh` para rodar todos de uma vez (requer
+`make`/`gcc`/`as` — ver a seção de montagem acima):
+
+```
+./run-tests.sh
+```
+
 ---
 
 ## Convenção de chamada adotada
@@ -119,13 +121,10 @@ externos:
   ordem em que aparece** (`pushq %rax`, ou duas instruções equivalentes para
   um valor real em `%xmm0`), empilha a ligação estática computada, e só
   então executa `call`. Quem limpa a pilha depois é o **chamador**
-  (`addq`). Os offsets de parâmetro são atribuídos em **ordem inversa** à de
-  empilhamento (1º parâmetro declarado recebe o offset mais baixo, 24, não
-  importa quantos parâmetros existam ao todo) — assim parsing e empilhamento
-  andam ambos em ordem natural (esquerda pra direita), sem precisar
-  reordenar instrução nenhuma; só a atribuição de offsets (feita numa
-  passada só, depois que `parmlist()` termina e a aridade total já é
-  conhecida) é que vai "de trás pra frente".
+  (`addq`). Como a pilha cresce para baixo, o último argumento empilhado fica
+  mais perto da ligação estática: o último parâmetro declarado recebe `24`, e
+  o primeiro recebe `24 + 8 * (aridade - 1)`. A atribuição dos offsets é feita
+  depois que `parmlist()` termina e a aridade total é conhecida.
   - **Cálculo da ligação estática**: seja `D` o nível léxico declarado do
     subprograma chamado (nível em que roda o seu corpo) e `C` o nível do
     ponto de chamada. `hops = C - (D-1)`. Se `hops == 0`, passa o `%rbp`
@@ -146,13 +145,9 @@ externos:
   resultado em `%eax`/`%xmm0`, exatamente como uma atribuição normal; não há
   slot de retorno separado no registro de ativação.
 - **Sem reserva explícita de pilha para locais** (`subq` no prólogo): os
-  subprogramas de exemplo usam poucos slots de 8 bytes, dentro da "red zone"
-  de 128 bytes abaixo de `%rsp` que o x86-64 garante contra reentrância por
-  sinal — a mesma simplificação que os próprios `.s` de apoio do projeto
-  (`test-as.s`, `test-as-mix.s`) já usam. Isso significa que esta convenção
-  **não é adequada para subprogramas com muitas variáveis locais** (mais de
-  ~16 slots de 8 bytes) sem adicionar um `subq`/`addq` correspondente — fora
-  do escopo dos exemplos exigidos.
+- **Variáveis locais**: cada bloco reserva com `subq` o espaço dos slots
+  declarados antes de emitir suas chamadas e seu corpo. Assim, chamadas
+  subsequentes não sobrescrevem locais que estejam abaixo de `%rbp`.
 
 ---
 
@@ -162,6 +157,196 @@ externos:
 > aqui**, nesta seção, no momento em que é feita — com o quê mudou, por quê, e
 > em quais arquivos. Isso vale também para alterações futuras (não só as
 > listadas abaixo). Novas entradas devem ser adicionadas no topo da lista.
+
+### 2026-12-09 — Corrige montagem de reais e crashes na bateria
+
+1. **Constantes reais**: o carregamento imediato via `movss` não é aceito pelo
+  GAS. Agora os bits IEEE-754 são copiados para um inteiro e transferidos
+  para `%xmm0` com `movd`.
+2. **Offsets dos parâmetros**: argumentos empilhados em ordem de declaração
+  apareciam no frame na ordem oposta. Os offsets agora são atribuídos de trás
+  para frente, alinhados ao layout real da pilha; isso evita, por exemplo,
+  tratar um valor inteiro como o endereço de um parâmetro `VAR`.
+3. **Variáveis locais**: blocos agora reservam espaço de frame para seus
+  locais antes de qualquer chamada. Isso evita que pushes de argumentos e
+  ligações estáticas sobrescrevam dados que estavam sendo armazenados na
+  red zone.
+
+**Arquivos alterados:** `parser.c`, `symtab.c`, `include/symtab.h`, `README.md`.
+
+### 2026-12-09 — Três bugs estruturais de geração de código, encontrados rodando `run-tests.sh` de verdade
+
+O usuário rodou `run-tests.sh` numa máquina com toolchain C de verdade (algo
+que eu não tinha neste ambiente) e trouxe a saída real. Isso expôs três bugs
+de geração de código que a leitura manual não conseguia pegar — só apareciam
+na hora de montar/ligar/rodar:
+
+1. **`block()`: corpo de subprograma "vazava" para quem o cerca**
+   Nenhum `jmp` pulava por cima do rótulo + prólogo + epílogo de cada
+   `procedure`/`function` — a execução simplesmente cai sequencialmente
+   dentro deles (já que não existe desvio nenhum ali), rodando o corpo do
+   subprograma como se fosse parte do código de quem o declara, toda vez que
+   a execução passa por aquele ponto (e não só quando de fato chamado).
+   Causava o segfault (status 139) no `05_correto_escopos.pas` (a ordem real
+   de execução era: prólogo de `main` → corpo de `interna` (sem nunca ter
+   sido chamada) → `ret` de volta pra quem quer que tenha chamado `main`,
+   nunca chegando ao corpo verdadeiro de `main`). Corrigido emitindo
+   `jmp .Lskip` antes de cada rótulo de subprograma, com `.Lskip:` logo
+   depois do seu `ret` — a única forma de entrar no corpo passa a ser um
+   `call` de verdade (de `emit_call()`).
+
+2. **Descritores de parâmetro ficavam inválidos depois que o escopo do
+   subprograma fechava**
+   `symtab[descritor].paramfirst`/`paramlast` apontavam direto para índices
+   da tabela de símbolos principal — que são truncados e **reaproveitados**
+   assim que o escopo daquele subprograma fecha (`symtab_exit_scope`). Uma
+   declaração posterior que reusa esses mesmos índices corrompe silenciosamente
+   a descrição dos parâmetros de um subprograma já encerrado. Era exatamente
+   o caso do `04_correto_subprogramas.pas`: o parâmetro `x` de `dobro` ficava
+   nos índices 2..3; ao sair do escopo de `dobro`, esses índices voltavam a
+   ficar livres, e `acrescenta` (declarada logo em seguida) acabava sendo
+   registrada bem ali — então, ao chamar `dobro(20)` de dentro do corpo
+   principal, `emit_call` lia os dados de `acrescenta` como se fossem o
+   parâmetro de `dobro`, gerando um erro semântico de tipo incompatível
+   totalmente espúrio.
+   Corrigido com uma tabela nova e permanente, `paramdescs[]`
+   (`include/symtab.h`/`symtab.c`), que nunca é truncada: `symtab_commit_params()`
+   copia `type`/`byref` de cada parâmetro pra lá assim que `parmlist()`
+   termina (antes do escopo correspondente poder ser reaproveitado), e
+   `paramfirst`/`paramlast` passam a indexar essa tabela nova, não mais a
+   `symtab[]` principal. `emit_call()` atualizado para ler de `paramdescs[]`.
+
+3. **Geração de código do `IF` estava com três problemas ao mesmo tempo**
+   - Texto placeholder (`<stmt¹.as>`, `<stmt².as>`) era literalmente escrito
+     no arquivo `.s` gerado — não é sintaxe de assembly nenhuma, quebra a
+     montagem na hora.
+   - Os rótulos `.Lx` eram definidos **sem o dois-pontos** (`".L%d\n"` em vez
+     de `".L%d:\n"`) — sintaxe inválida em GAS (sem o `:`, o montador lê
+     `.Lx` como token solto, não como definição de rótulo).
+   - A estrutura de desvio em si estava errada: os dois `stmt()` (then/else)
+     eram chamados um atrás do outro **sem nenhum desvio entre eles**, então
+     mesmo corrigindo só o `:`, os dois ramos sempre executariam
+     sequencialmente, incondicionalmente — o `jz` inicial não pulava por
+     cima de nada de fato.
+   Reescrito o `case IF` em `stmt()` com a estrutura clássica correta:
+   `jz .L1` (pula pro `else`/fim se falso) → `then` → `jmp .L2` (só se há
+   `else`, pula o `else`) → `.L1:` → `else` → `.L2:`. Quebrava a montagem de
+   `02_correto_controle.pas` e `03_correto_reais.pas` (ambos usam
+   `if...then...else`).
+
+**Arquivos alterados:** `parser.c`, `include/symtab.h`, `symtab.c`.
+
+**Ainda não resolvido** (mesmo item já registrado na entrada anterior,
+continua de pé): nenhum operador binário emite instrução de combinação de
+verdade (`+ - * / div mod` e os relacionais só carregam o último fator em
+`%eax`/`%xmm0`) — então mesmo com estes três bugs corrigidos, os valores
+calculados em tempo de execução ainda não são os certos, e `while`/`repeat`
+ainda não geram nenhum desvio de controle (rodam o corpo no máximo uma vez,
+sem laço de verdade). Resolver isso continua pendente de uma rodada própria.
+
+### 2026-12-08 (5) — Script de teste automatizado (`run-tests.sh`)
+
+O usuário pediu instruções para testar o compilador numa máquina com
+toolchain C de verdade (este ambiente de desenvolvimento não tem
+`gcc`/`as`/`make` disponíveis). Criado `run-tests.sh` na raiz do projeto:
+builda com `make`, roda `mypas` em cada `.pas` de `Bateria de testes/`, e
+para os que compilam com sucesso, monta (`as`), liga (`gcc`) e executa,
+reportando o status de saída de cada um numa tabela. Documentado na seção
+"Montagem, ligação e execução dos exemplos" do README.
+
+**Arquivos criados:** `run-tests.sh`.
+
+### 2026-12-08 (4) — Verificação contra a "Bateria de testes" e correção de bugs críticos
+
+O usuário adicionou uma pasta `Bateria de testes/` com 10 programas Pascal
+(5 "correto", 5 "erro") e pediu para verificar se o compilador passava
+neles. Sem compilador C disponível neste ambiente, a verificação foi feita
+rastreando manualmente, instrução a instrução, o comportamento de `parser.c`
+contra cada arquivo. Isso encontrou dois bugs críticos (um loop infinito, uma
+recursão infinita/estouro de pilha) introduzidos nas rodadas anteriores, mais
+um bug de ordenação e duas lacunas pequenas — todos corrigidos aqui. Ver a
+mensagem de resposta ao usuário para o veredito detalhado de cada um dos 10
+arquivos de teste.
+
+1. **`match()`: sentinela de fim de arquivo errado (`0` em vez de `EOF`) —
+   causava loop infinito**
+   O laço de recuperação em modo pânico checava `lookahead != 0` para saber
+   quando parar de pedir mais tokens, mas `gettoken()` (via `lexer.c`) nunca
+   retorna `0` no fim do arquivo — o `getc()` de fallback retorna o `EOF`
+   padrão (`-1`). Num arquivo onde um comentário `{` sem fechamento consome o
+   resto do arquivo (exatamente o caso de `06_erro_comentario.pas`), o laço
+   de recuperação nunca via sua condição de parada ficar verdadeira e
+   chamava `gettoken()` para sempre. Corrigido para checar `lookahead !=
+   EOF`.
+
+2. **`smpexpr()`: fator ausente causava recursão infinita (estouro de
+   pilha)**
+   O `switch` de fatores tinha só `UINT`/`FLT`/`ID`/`default` — qualquer
+   token que não fosse nenhum desses (inclusive um `(` ausente de verdade,
+   tipo `2 + ;`) caía no `default`, que fazia `match('('); ...; expr(...)`
+   incondicionalmente. Quando não havia `(` nenhum ali (nada a recuperar) e
+   o token atual já era um ponto de sincronização (ex.: `;`), `match('(')`
+   não consumia nada, e o código recursava em `expr()`/`smpexpr()` de novo,
+   caindo exatamente no mesmo estado — recursão sem fim. Corrigido separando
+   `case '(':` (único caso que deve de fato recursar) de um `default:` novo,
+   que só reporta o erro e retorna, sem chamar `expr()`. Causado por
+   `07_erro_sintaxe_recuperacao.pas` (`2 + ;`) e por `08_erro_tipos.pas`
+   (`true`/`false`, não suportados antes desta rodada — ver item 4).
+
+3. **`smpexpr()`, caso `ID`: `match(ID)` chamado depois da chamada de
+   função, não antes**
+   Para uma função usada dentro de uma expressão (`FUNCTYPE`), o código
+   despachava para `emit_call()` **antes** de consumir o próprio nome da
+   função — então `emit_call()` via o lookahead ainda em cima do nome (ex.:
+   `dobro`), nunca no `(` que vem depois, e tratava a chamada como se não
+   tivesse argumento nenhum (erro de aridade falso), e o `(20)` nunca era
+   consumido por ninguém. Corrigido: `match(ID)` agora acontece logo após o
+   `symtab_lookup`, antes do `switch` que decide o que fazer com o
+   identificador. Encontrado rastreando `04_correto_subprogramas.pas`
+   (`dobro(20)` usado dentro de `acrescenta(resultado, dobro(20))`).
+
+4. **Suporte a literais `true`/`false` (ausente) e armazenamento de
+   variável `BOOLEAN`**
+   `smpexpr()` não tinha nenhum caso para os tokens `TRUE`/`FALSE` — caíam
+   no bug do item 2. Adicionados como fatores que carregam `$1`/`$0` em
+   `%eax` e sintetizam tipo `BOOL`. Também fechada a lacuna em que atribuir
+   a, ou ler, uma variável `BOOLEAN` nunca emitia instrução nenhuma (o
+   `switch` de carga/armazenamento só tinha casos para `INT32`/`FLT32`) —
+   `BOOL` agora é tratado como `INT32` (0/1 em `%eax`) nesses dois pontos.
+
+5. **`DIV`/`MOD` implementados**
+   A entrada de changelog anterior dizia que `DIV`/`MOD`/`AND`/`OR`/`NOT`
+   estavam fora de escopo (o enunciado explicitamente não exige). Só que
+   `01_correto_aritmetica.pas` usa `div`/`mod` e espera compilar sem erro —
+   então, para a bateria de testes do usuário fazer sentido, `DIV`/`MOD`
+   foram implementados (exigem operandos inteiros, resultado inteiro, mesma
+   precedência de `*`/`/`), no mesmo nível de completude dos demais
+   operadores (ver limitação 6 abaixo). `AND`/`OR`/`NOT` continuam fora de
+   escopo — nenhum teste da bateria os usa.
+
+**Arquivos alterados:** `parser.c`.
+
+#### Limitação sistêmica encontrada (pré-existente, não introduzida nesta
+rodada, mas o achado mais importante da verificação)
+
+6. **Nenhum operador binário (`+ - * / div mod` e os relacionais) emite
+   instrução de combinação de verdade.** Rastreando os testes, percebi que
+   `smpexpr()`/`expr()` sempre fizeram só a checagem de tipo e a carga do
+   **fator mais recente** em `%eax`/`%xmm0` — nunca existiu um
+   `addl`/`subl`/`imull`/`idivl`/`cmpl`+`setcc` combinando dois valores. Isso
+   já vinha do material de aula original (um exemplo didático de ações
+   semânticas, não um compilador funcional) e eu não tinha percebido o
+   tamanho do buraco até rastrear os testes com valores concretos. Isso
+   significa que mesmo os testes "corretos" que compilam sem nenhum erro
+   (todos, exceto o 01 antes do item 5) **não calculam o resultado certo em
+   tempo de execução** — cada operação simplesmente sobrescreve
+   `%eax`/`%xmm0` com o próximo fator, descartando o anterior. Resolver isso
+   de verdade exige um esquema de empilhar o operando esquerdo antes de
+   avaliar o direito (ou alocar registradores) e emitir a instrução de
+   combinação certa por tipo/operador — outra peça de arquitetura do
+   tamanho da convenção de chamada da rodada anterior. **Não implementado
+   aqui** — ver a mensagem de resposta ao usuário para a decisão de como
+   proceder.
 
 ### 2026-12-08 (3) — Escopos, subprogramas e recuperação de erros (2ª parte do enunciado)
 
